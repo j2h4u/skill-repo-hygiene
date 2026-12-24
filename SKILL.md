@@ -188,7 +188,7 @@ git log --oneline HEAD..upstream/main | head -15
 Baseline: the sweep script of this skill, `scripts/github-sweep` — read-only, covers
 PRs (+reviews/checks), Actions runs, code-scanning/Dependabot/secret-scanning alerts,
 security config, rulesets, releases, deployments, and local git divergence in one
-pass. It needs `gh` signed in; 69 tests hold it (`python -m pytest tests`).
+pass. It needs `gh` signed in; 75 tests hold it (`python -m pytest tests`).
 
 ```bash
 python3 <skill>/scripts/github-sweep [owner/repo]            # repo arg optional, defaults to cwd

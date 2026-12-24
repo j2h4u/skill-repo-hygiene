@@ -20,6 +20,7 @@ Runner = Callable[[list[str]], subprocess.CompletedProcess[str]]
 JsonValue = Any
 _MAX_ERROR_LENGTH = 500
 _ACTIVE_RUN_WARNING_AGE = timedelta(hours=1)
+_ORIGIN_RE = re.compile(r"(?:https?://github\.com/|ssh://git@github\.com/|git@github\.com:)([^/\s]+/[^/\s]+?)(?:\.git)?", re.I)
 _TOKEN_PATTERN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b")
 _SECRET_VALUE_PATTERN = re.compile(
     r"(?i)\b(authorization|access_token|token|client_secret)\b([=:]\s*)((?:Bearer\s+)?[^\s,;]+)"
@@ -1060,6 +1061,20 @@ def _config_exceptions(
     return exceptions
 
 
+def _cwd_is_the_repo(repo: object) -> bool:
+    """Whether the working directory is a checkout of `repo`: its local state
+    is then part of the sweep. From another checkout it is another's, and is
+    left out. Without a repository to compare with, it is taken as the one."""
+    if not isinstance(repo, str) or not repo.strip():
+        return True
+    try:
+        remote = _subprocess_runner(["git", "remote", "get-url", "origin"])
+    except OSError:
+        return False
+    match = _ORIGIN_RE.fullmatch(remote.stdout.strip()) if remote.returncode == 0 else None
+    return match is not None and match.group(1).lower() == repo.strip().lower()
+
+
 def _local_git_exceptions() -> list[ExceptionRecord]:
     """Report read-only local checkout state when the current directory is one."""
     run = _subprocess_runner
@@ -1158,7 +1173,7 @@ def _local_branch_exceptions(run: Runner) -> list[ExceptionRecord]:
 
 
 def _exceptions(payload: dict[str, JsonValue], now: datetime) -> list[ExceptionRecord]:
-    local_exceptions = _local_git_exceptions()
+    local_exceptions = _local_git_exceptions() if _cwd_is_the_repo(payload.get("repo")) else []
     selector_error = payload.get("selector_error")
     if selector_error:
         detail = _section_error(selector_error) if isinstance(selector_error, dict) else "repository unavailable"

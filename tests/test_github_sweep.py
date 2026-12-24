@@ -626,3 +626,32 @@ def test_the_command_line_takes_the_owner_and_the_ignore_file(tmp_path, monkeypa
     )
     assert code == 0
     assert seen == {"repo": "j2h4u/demo", "free_plan_owners": frozenset({"j2h4u", "other"}), "ignore_file": path}
+
+
+@pytest.mark.parametrize(
+    "remote, repo, expected",
+    [
+        ("git@github.com:J2H4U/Demo.git\n", "j2h4u/demo", True),
+        ("https://github.com/j2h4u/demo\n", "j2h4u/demo", True),
+        ("git@github.com:j2h4u/other.git\n", "j2h4u/demo", False),
+        ("", "j2h4u/demo", False),
+        ("git@github.com:j2h4u/other.git\n", None, True),
+    ],
+)
+def test_the_cwd_is_the_repo_only_when_its_origin_names_it(monkeypatch, remote, repo, expected):
+    # The local state of the working directory belongs to the sweep of its own
+    # repository; from another checkout it is another's, and is left out
+    monkeypatch.setattr(
+        github_sweep,
+        "_subprocess_runner",
+        lambda command: subprocess.CompletedProcess(command, 0 if remote else 1, remote, ""),
+    )
+    assert github_sweep._cwd_is_the_repo(repo) is expected
+
+
+def test_the_local_state_of_another_checkout_is_not_swept(monkeypatch):
+    sentinel = github_sweep.ExceptionRecord("git", "dirty", "warning", "inspect_dirty_worktree", "x")
+    monkeypatch.setattr(github_sweep, "_local_git_exceptions", lambda: [sentinel])
+    monkeypatch.setattr(github_sweep, "_cwd_is_the_repo", lambda repo: False)
+    findings = github_sweep._exceptions({"repo": "j2h4u/demo", "sections": {}}, github_sweep.datetime.now(github_sweep.UTC))
+    assert sentinel not in findings
