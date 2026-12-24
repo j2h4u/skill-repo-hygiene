@@ -49,11 +49,19 @@ Ask the agent to check the hygiene of a repository, or invoke the skill by name:
 Routes: the whole audit by default; `github sweep` for the control-plane alone;
 `clean tmp` for the traces; `sync with the template` for the meta layer.
 
-## Companion
+## The sweep script
 
-The GitHub layer takes a deterministic sweep script as its baseline where the host
-has one (`github-sweep`); without it the skill's own `gh` commands cover the same
-ground.
+`scripts/github-sweep` is the deterministic probe of the GitHub layer: one read-only
+pass over pull requests, Actions runs, security alerts and settings, branches,
+releases and local divergence, printed as `INFO:` lines and `EXCEPTION:` lines
+that each carry an `action=`. Two things are the host's to declare: the owners on
+the GitHub Free plan (`--free-plan-owner`, or `GITHUB_SWEEP_FREE_PLAN_OWNERS`) and
+the repositories to leave alone (`--ignore-file`, or `GITHUB_SWEEP_IGNORE_FILE`).
+
+```sh
+python3 scripts/github-sweep owner/repo
+python3 -m pytest tests
+```
 
 ## License
 

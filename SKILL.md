@@ -142,12 +142,12 @@ git rev-list --left-right --count HEAD...@{upstream}  # unpushed/unpulled
 
 #### A1.1a Branch audit (agents spawn branches and forget them)
 
-**Deterministic source: the sweep script.** `~/scripts/github-sweep` inventories every
+**Deterministic source: the sweep script.** `scripts/github-sweep` of this skill inventories every
 branch (remote via API, local-only via git) with verdicts — the agent reads them, never
 assembles by hand:
 
 ```bash
-~/scripts/github-sweep [owner/repo] | grep -E 'branches'
+python3 <skill>/scripts/github-sweep [owner/repo] | grep -E 'branches'
 ```
 
 Output contract:
@@ -185,25 +185,24 @@ git log --oneline HEAD..upstream/main | head -15
 
 ## A2. GitHub control-plane
 
-Baseline: a deterministic sweep script — read-only, covers PRs (+reviews/checks), Actions
-runs, code-scanning/Dependabot/secret-scanning alerts, security config, rulesets, releases,
-deployments, and local git divergence in one pass. Where the host has one:
+Baseline: the sweep script of this skill, `scripts/github-sweep` — read-only, covers
+PRs (+reviews/checks), Actions runs, code-scanning/Dependabot/secret-scanning alerts,
+security config, rulesets, releases, deployments, and local git divergence in one
+pass. It needs `gh` signed in; 69 tests hold it (`python -m pytest tests`).
 
 ```bash
-~/scripts/github-sweep [owner/repo]   # repo arg optional, defaults to cwd
+python3 <skill>/scripts/github-sweep [owner/repo]            # repo arg optional, defaults to cwd
+python3 <skill>/scripts/github-sweep --free-plan-owner <login> --ignore-file <path> owner/repo
 ```
 
-Without it, the same ground in `gh` (read-only):
-
-```bash
-gh pr list --state open --json number,title,author,headRefOid,mergeStateStatus,statusCheckRollup
-gh run list --limit 30 --json databaseId,name,status,conclusion,headSha,event,createdAt
-gh api "repos/{owner}/{repo}/actions/runs?status=action_required" --jq '.workflow_runs[]|{id,name,head_branch}'
-gh api "repos/{owner}/{repo}/dependabot/alerts?state=open" --jq 'length'
-gh api "repos/{owner}/{repo}/code-scanning/alerts?state=open" --jq 'length'   # 403 on a free private repo: plan-gated
-gh release list --limit 3
-git fetch --prune --quiet && git branch -r --merged origin/main && git rev-list --left-right --count HEAD...@{upstream}
-```
+- `--free-plan-owner` (repeatable; else `GITHUB_SWEEP_FREE_PLAN_OWNERS`, comma-separated):
+  the owners whose private repositories run on the GitHub Free plan — there the
+  GHAS-gated features (code scanning, secret scanning) cannot be enabled, and their
+  403 is reported as *plan-gated*, not as blocked access. Declare them on the host
+  once — a wrapper that carries the values of the host is the usual way.
+- `--ignore-file` (else `GITHUB_SWEEP_IGNORE_FILE`, else `github-audit-ignore.txt`
+  beside the script): repositories the sweep leaves alone, one `owner/repo` a line,
+  `#` for comments — retired projects, ones not to be audited.
 
 Output protocol:
 - `SWEEP: clean|action_required|blocked` — overall verdict

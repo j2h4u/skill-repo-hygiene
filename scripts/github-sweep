@@ -1,0 +1,1412 @@
+#!/usr/bin/env python3
+"""Read-only GitHub control-plane exception sweep for agents."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import subprocess
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+Runner = Callable[[list[str]], subprocess.CompletedProcess[str]]
+JsonValue = Any
+_MAX_ERROR_LENGTH = 500
+_ACTIVE_RUN_WARNING_AGE = timedelta(hours=1)
+_TOKEN_PATTERN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b")
+_SECRET_VALUE_PATTERN = re.compile(
+    r"(?i)\b(authorization|access_token|token|client_secret)\b([=:]\s*)((?:Bearer\s+)?[^\s,;]+)"
+)
+_WHITESPACE_PATTERN = re.compile(r"\s+")
+_ESSENTIAL_SECTIONS = (
+    "repository",
+    "pull_requests",
+    "workflows",
+    "workflow_runs",
+    "code_scanning_alerts",
+    "dependabot_alerts",
+    "secret_scanning_alerts",
+)
+# Private repositories of an owner on the GitHub Free plan cannot enable the
+# GHAS-gated security features (code scanning, secret scanning). The REST API
+# exposes no plan field to OAuth tokens, so the operator declares such owners:
+# the environment variable GITHUB_SWEEP_FREE_PLAN_OWNERS (comma-separated) or
+# --free-plan-owner, repeatable. Undeclared, nothing is gated — and a 403 of a
+# gated section is then reported as the blocked access it looks like.
+# The repositories the sweep leaves alone are listed in a file, one
+# `owner/repo` a line, `#` for comments: --ignore-file, else
+# GITHUB_SWEEP_IGNORE_FILE, else `github-audit-ignore.txt` beside the script.
+# A missing file ignores nothing.
+# Sections whose unavailability is expected on free-plan private repos.
+_PLAN_GATED_SECTIONS = ("code_scanning_alerts", "secret_scanning_alerts")
+
+
+@dataclass(frozen=True)
+class ExceptionRecord:
+    system: str
+    object_name: str
+    severity: str
+    action: str
+    reason: str
+
+    def render(self) -> str:
+        return (
+            f"EXCEPTION: {self.system} {self.object_name} {self.severity} "
+            f"action={self.action} reason={_compact(self.reason, limit=360)}"
+        )
+
+
+@dataclass(frozen=True)
+class InfoRecord:
+    system: str
+    object_name: str
+    state: str
+    detail: str
+
+    def render(self) -> str:
+        return f"INFO: {self.system} {self.object_name} state={self.state} detail={_compact(self.detail, limit=360)}"
+
+
+def _free_plan_owners() -> frozenset[str]:
+    """The owners declared on the GitHub Free plan, lower-cased."""
+    return frozenset(
+        owner.strip().lower()
+        for owner in os.environ.get("GITHUB_SWEEP_FREE_PLAN_OWNERS", "").split(",")
+        if owner.strip()
+    )
+
+
+def _ignored_repositories(path: Path | None = None) -> set[str]:
+    """`owner/repo` lines of the ignore file, lower-cased; nothing when absent."""
+    file = path or Path(os.environ.get("GITHUB_SWEEP_IGNORE_FILE") or Path(__file__).with_name("github-audit-ignore.txt"))
+    try:
+        lines = file.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return set()
+    return {line.split("#", 1)[0].strip().lower() for line in lines if line.split("#", 1)[0].strip()}
+
+
+def _subprocess_runner(command: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(command, capture_output=True, text=True, check=False, shell=False)
+
+
+def _compact(value: object, limit: int = 180) -> str:
+    text = _WHITESPACE_PATTERN.sub("_", str(value).strip())
+    return text if len(text) <= limit else f"{text[: limit - 3]}..."
+
+
+def _unavailable(error: str) -> dict[str, JsonValue]:
+    redacted = _TOKEN_PATTERN.sub("[REDACTED]", error)
+    redacted = _SECRET_VALUE_PATTERN.sub(r"\1\2[REDACTED]", redacted)
+    if len(redacted) > _MAX_ERROR_LENGTH:
+        redacted = f"{redacted[: _MAX_ERROR_LENGTH - 3]}..."
+    return {"available": False, "error": redacted}
+
+
+def _run_json(command: list[str], runner: Runner) -> dict[str, JsonValue]:
+    try:
+        result = runner(command)
+    except OSError as exc:
+        return _unavailable(str(exc))
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip() or f"gh exited with status {result.returncode}"
+        return _unavailable(detail)
+    try:
+        return {"available": True, "data": json.loads(result.stdout)}
+    except json.JSONDecodeError as exc:
+        return _unavailable(f"invalid JSON from gh: {exc.msg}")
+
+
+def _run_status(command: list[str], runner: Runner) -> dict[str, JsonValue]:
+    try:
+        result = runner(command)
+    except OSError as exc:
+        return _unavailable(str(exc))
+
+    response = result.stdout or ""
+    statuses = re.findall(r"^HTTP/\d(?:\.\d)?\s+(\d{3})(?:\s|$)", response, re.MULTILINE)
+    if not statuses:
+        detail = (result.stderr or response).strip() or f"gh exited with status {result.returncode}"
+        return _unavailable(detail)
+
+    status = int(statuses[-1])
+    if status == 204:
+        return {"available": True, "data": {"enabled": True}}
+    if status == 404:
+        return {"available": True, "data": {"enabled": False}}
+    return _unavailable(f"GitHub API returned HTTP status {status}")
+
+
+def _normalize_pages(data: JsonValue) -> JsonValue:
+    if not isinstance(data, list) or not data:
+        return data
+    if all(isinstance(page, list) for page in data):
+        return [item for page in data for item in page]
+    if not all(isinstance(page, dict) for page in data):
+        return data
+    merged: dict[str, JsonValue] = {}
+    for page in data:
+        for key, value in page.items():
+            if isinstance(value, list):
+                merged.setdefault(key, [])
+                if isinstance(merged[key], list):
+                    merged[key].extend(value)
+            else:
+                merged[key] = value
+    return merged
+
+
+def _api(path: str, runner: Runner, *, paginate: bool = False) -> dict[str, JsonValue]:
+    command = ["gh", "api", path]
+    if paginate:
+        command.extend(("--paginate", "--slurp"))
+    result = _run_json(command, runner)
+    if paginate and result["available"]:
+        result["data"] = _normalize_pages(result["data"])
+    return result
+
+
+def _repo_selector(runner: Runner) -> tuple[str | None, dict[str, JsonValue] | None]:
+    result = _run_json(["gh", "repo", "view", "--json", "nameWithOwner"], runner)
+    if not result["available"]:
+        return None, result
+    payload = result["data"]
+    if not isinstance(payload, dict) or not isinstance(payload.get("nameWithOwner"), str):
+        return None, _unavailable("gh repo view returned no nameWithOwner")
+    return payload["nameWithOwner"], None
+
+
+def _items(section: dict[str, JsonValue]) -> list[dict[str, JsonValue]]:
+    data = section.get("data")
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    if isinstance(data, dict):
+        for key in ("items", "workflows", "workflow_runs", "check_runs", "alerts", "rulesets", "releases", "deployments", "branches"):
+            value = data.get(key)
+            if isinstance(value, list):
+                return [item for item in value if isinstance(item, dict)]
+    return []
+
+
+def _pull_requests(repo: str, runner: Runner) -> dict[str, JsonValue]:
+    result = _api(f"repos/{repo}/pulls?state=open&per_page=100", runner, paginate=True)
+    if not result["available"] or not isinstance(result["data"], list):
+        return result
+
+    pull_requests: list[dict[str, JsonValue]] = []
+    partial_reasons: list[str] = []
+    for pull_request in result["data"]:
+        if not isinstance(pull_request, dict):
+            partial_reasons.append("open pull request entry was not an object")
+            continue
+        number = pull_request.get("number")
+        head = pull_request.get("head")
+        sha = head.get("sha") if isinstance(head, dict) else None
+        if not isinstance(number, int):
+            partial_reasons.append("pull request number unavailable")
+        if not isinstance(sha, str):
+            partial_reasons.append(f"pull request #{number or 'unknown'} head SHA unavailable")
+        details = (
+            _api(f"repos/{repo}/pulls/{number}", runner)
+            if isinstance(number, int)
+            else _unavailable("pull request number unavailable")
+        )
+        reviews = (
+            _api(f"repos/{repo}/pulls/{number}/reviews?per_page=100", runner, paginate=True)
+            if isinstance(number, int)
+            else _unavailable("pull request number unavailable")
+        )
+        checks = (
+            _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100", runner, paginate=True)
+            if isinstance(sha, str)
+            else _unavailable("pull request head SHA unavailable")
+        )
+        for name, section in (("details", details), ("reviews", reviews), ("checks", checks)):
+            if not section.get("available", False):
+                partial_reasons.append(f"pull request #{number or 'unknown'} {name}: {_section_error(section)}")
+        detail_data = details.get("data") if details.get("available", False) else None
+        enriched_pull_request = {**pull_request}
+        if isinstance(detail_data, dict):
+            for key in (
+                "additions",
+                "deletions",
+                "changed_files",
+                "mergeable",
+                "mergeable_state",
+                "rebaseable",
+                "draft",
+            ):
+                if key in detail_data:
+                    enriched_pull_request[key] = detail_data[key]
+        pull_requests.append(
+            {
+                **enriched_pull_request,
+                "details": details,
+                "reviews": reviews,
+                "checks": checks,
+                "review_state": _review_state(reviews),
+                "check_state": _check_state(checks),
+            }
+        )
+
+    bots = [pull_request for pull_request in pull_requests if _is_bot(pull_request)]
+    enji = [pull_request for pull_request in pull_requests if "enji" in _author_login(pull_request).lower()]
+    return {
+        "available": True,
+        "data": {
+            "items": pull_requests,
+            "groups": {"bot_authored": bots, "enji_authored": enji},
+            "coverage": {
+                "source": "github_api",
+                "complete": not partial_reasons,
+                "partial_reasons": partial_reasons,
+            },
+        },
+    }
+
+
+def _author_login(pull_request: dict[str, JsonValue]) -> str:
+    author = pull_request.get("user")
+    return author.get("login", "") if isinstance(author, dict) and isinstance(author.get("login"), str) else ""
+
+
+def _is_bot(pull_request: dict[str, JsonValue]) -> bool:
+    author = pull_request.get("user")
+    return isinstance(author, dict) and (
+        author.get("type") == "Bot" or _author_login(pull_request).lower().endswith("[bot]")
+    )
+
+
+def _review_state(reviews: dict[str, JsonValue]) -> str:
+    states = {review.get("state") for review in _items(reviews)}
+    if "CHANGES_REQUESTED" in states:
+        return "changes_requested"
+    if "APPROVED" in states:
+        return "approved"
+    return "review_required"
+
+
+def _check_state(checks: dict[str, JsonValue]) -> str:
+    check_items = _items(checks)
+    if not checks["available"]:
+        return "unavailable"
+    if any(
+        check.get("conclusion") in {"failure", "timed_out", "cancelled", "action_required"} for check in check_items
+    ):
+        return "failed"
+    if any(check.get("status") != "completed" for check in check_items):
+        return "in_progress"
+    return "passed"
+
+
+def _head_sha(pull_request: dict[str, JsonValue]) -> str | None:
+    head = pull_request.get("head")
+    return head.get("sha") if isinstance(head, dict) and isinstance(head.get("sha"), str) else None
+
+
+def _head_ref(pull_request: dict[str, JsonValue]) -> str:
+    head = pull_request.get("head")
+    return _compact(head.get("ref", "unknown")) if isinstance(head, dict) else "unknown"
+
+
+def _base_ref(pull_request: dict[str, JsonValue]) -> str:
+    base = pull_request.get("base")
+    return _compact(base.get("ref", "unknown")) if isinstance(base, dict) else "unknown"
+
+
+def _merge_state(pull_request: dict[str, JsonValue]) -> str:
+    state = pull_request.get("mergeable_state")
+    return _compact(state) if isinstance(state, str) and state else "unknown"
+
+
+def _bool_state(value: object) -> str:
+    return str(value).lower() if isinstance(value, bool) else "unknown"
+
+
+def _check_count(pull_request: dict[str, JsonValue]) -> int:
+    checks = pull_request.get("checks")
+    return len(_items(checks)) if isinstance(checks, dict) else 0
+
+
+def _check_names(pull_request: dict[str, JsonValue], *, failing: bool) -> str:
+    checks = pull_request.get("checks")
+    if not isinstance(checks, dict):
+        return "unknown"
+    names: list[str] = []
+    for check in _items(checks):
+        is_failing = check.get("conclusion") in {"failure", "timed_out", "cancelled", "action_required"}
+        is_pending = check.get("status") != "completed"
+        if (failing and is_failing) or (not failing and is_pending):
+            app = check.get("app")
+            app_name = app.get("name") if isinstance(app, dict) else None
+            names.append(_compact(check.get("name") or app_name or "check_unknown"))
+    return ",".join(names) if names else "none"
+
+
+def _branches(
+    repo: str, default_branch: str, pull_requests: dict[str, JsonValue], runner: Runner
+) -> dict[str, JsonValue]:
+    """Inventory every remote branch: merge state vs main, age, PR tracking."""
+    listing = _api(f"repos/{repo}/branches?per_page=100", runner, paginate=True)
+    if not listing["available"]:
+        return listing
+    open_heads: dict[str, int] = {}
+    for pull_request in _items(pull_requests):
+        head = pull_request.get("head")
+        number = pull_request.get("number")
+        if isinstance(head, dict) and isinstance(head.get("ref"), str) and isinstance(number, int):
+            open_heads[head["ref"]] = number
+    records: list[dict[str, JsonValue]] = []
+    now = datetime.now(UTC)
+    for branch in _items(listing):
+        name = branch.get("name")
+        if not isinstance(name, str) or not name or name == default_branch:
+            continue
+        compare = _api(
+            f"repos/{repo}/compare/{quote(default_branch, safe='')}...{quote(name, safe='')}", runner
+        )
+        ahead: object = None
+        state = "unknown"
+        tip: object = None
+        compare_data = compare.get("data") if compare.get("available", False) else None
+        if isinstance(compare_data, dict):
+            ahead = compare_data.get("ahead_by")
+            state = _compact(compare_data.get("status"))
+            commits_list = compare_data.get("commits")
+            if isinstance(commits_list, list) and commits_list:
+                tip = commits_list[-1]
+            else:
+                tip = compare_data.get("merge_base_commit")
+        tip_data = tip.get("commit") if isinstance(tip, dict) else None
+        committer = tip_data.get("committer") if isinstance(tip_data, dict) else None
+        timestamp = _parse_timestamp(committer.get("date") if isinstance(committer, dict) else None)
+        message = tip_data.get("message") if isinstance(tip_data, dict) else None
+        subject = _compact(message.splitlines()[0]) if isinstance(message, str) and message else "unknown"
+        records.append(
+            {
+                "name": name,
+                "ahead_by": ahead,
+                "compare_state": state,
+                "age_days": (now - timestamp).days if timestamp is not None else None,
+                "last_subject": subject,
+                "open_pr": open_heads.get(name),
+            }
+        )
+    return {"available": True, "data": {"branches": records}}
+
+
+def _default_branch_protection(repo: str, branch: str, runner: Runner) -> dict[str, JsonValue]:
+    protection = _api(f"repos/{repo}/branches/{branch}/protection", runner)
+    if protection["available"]:
+        return {"available": True, "data": {"protected": True, "rules": protection["data"]}}
+    if "Branch not protected" in str(protection.get("error", "")):
+        return {"available": True, "data": {"protected": False}}
+    return protection
+
+
+def _workflow_contents(repo: str, workflows: dict[str, JsonValue], runner: Runner) -> dict[str, dict[str, JsonValue]]:
+    """Fetch active workflow files so policy checks can inspect their actions."""
+    if not workflows.get("available", False):
+        return {}
+    contents: dict[str, dict[str, JsonValue]] = {}
+    for workflow in _items(workflows):
+        path = workflow.get("path")
+        if workflow.get("state") != "active" or not isinstance(path, str) or not path:
+            continue
+        contents[path] = _api(f"repos/{repo}/contents/{quote(path, safe='/')}", runner)
+    return contents
+
+
+def _workflow_runs(repo: str, sections: dict[str, dict[str, JsonValue]], runner: Runner) -> dict[str, JsonValue]:
+    """Fetch Actions only for the default branch tip and current open PR heads."""
+    tip = sections["default_branch_tip"]
+    tip_data = tip.get("data")
+    sha = tip_data.get("sha") if isinstance(tip_data, dict) else None
+    if not tip.get("available", False) or not isinstance(sha, str) or not sha:
+        return _unavailable("default branch tip unavailable or malformed")
+    pulls = sections["pull_requests"]
+    if not pulls.get("available", False):
+        return _unavailable("open pull request inventory unavailable")
+    heads = {sha}
+    for pull_request in _items(pulls):
+        head = _head_sha(pull_request)
+        if not head:
+            return _unavailable("open pull request head SHA unavailable")
+        heads.add(head)
+    runs: list[dict[str, JsonValue]] = []
+    for head in sorted(heads):
+        result = _api(f"repos/{repo}/actions/runs?head_sha={quote(head, safe='')}&per_page=100", runner, paginate=True)
+        if not result["available"]:
+            return result
+        data = result.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("workflow_runs"), list):
+            return _unavailable(f"Actions response malformed for head {head}")
+        items = _items(result)
+        if isinstance(data.get("total_count"), int) and data["total_count"] > len(items):
+            return _unavailable(f"Actions inventory incomplete for head {head}: fetched={len(items)};total={data['total_count']}")
+        runs.extend(items)
+    return {"available": True, "data": {"workflow_runs": runs}}
+
+
+def sweep(
+    repo: str | None = None,
+    *,
+    runner: Runner | None = None,
+    ignore_file: Path | None = None,
+    free_plan_owners: frozenset[str] | None = None,
+) -> dict[str, JsonValue]:
+    """Collect all control-plane probes without mutating GitHub. The ignore
+    file and the owners on the Free plan come from the arguments, else from
+    the environment, else from the defaults beside the script."""
+    run = runner or _subprocess_runner
+    ignored = _ignored_repositories(ignore_file)
+    if repo is None:
+        local_repo = os.environ.get("GH_REPO")
+        if not local_repo:
+            try:
+                remote = run(["git", "remote", "get-url", "origin"])
+                match = re.fullmatch(r"(?:https?://github\.com/|ssh://git@github\.com/|git@github\.com:)([^/\s]+/[^/\s]+?)(?:\.git)?\s*", remote.stdout, re.I) if remote.returncode == 0 else None
+                local_repo = match.group(1) if match else None
+            except OSError:
+                pass
+        if local_repo and local_repo.lower() in ignored:
+            return {"repo": local_repo, "skipped": True}
+        repo, selector_error = _repo_selector(run)
+        if repo is None:
+            return {"repo": None, "sections": {}, "selector_error": selector_error}
+
+    if repo.lower() in ignored:
+        return {"repo": repo, "skipped": True}
+
+    repository = _api(f"repos/{repo}", run)
+    repository_data = repository.get("data")
+    security_data = repository_data.get("security_and_analysis") if isinstance(repository_data, dict) else None
+    repo_owner = repository_data.get("owner", {}) if isinstance(repository_data, dict) else {}
+    repo_private = isinstance(repository_data, dict) and repository_data.get("private") is True
+    declared = _free_plan_owners() if free_plan_owners is None else {owner.lower() for owner in free_plan_owners}
+    plan_gated = (
+        repo_private
+        and isinstance(repo_owner, dict)
+        and str(repo_owner.get("login") or "").lower() in declared
+    )
+    security_and_analysis = (
+        {"available": True, "data": security_data}
+        if isinstance(security_data, dict)
+        else _unavailable("security_and_analysis missing from repository response")
+    )
+    workflows = _api(f"repos/{repo}/actions/workflows?per_page=100", run, paginate=True)
+    sections: dict[str, dict[str, JsonValue]] = {
+        "repository": repository,
+        "dependabot_version_updates": _api(f"repos/{repo}/contents/.github/dependabot.yml", run),
+        "private_vulnerability_reporting": _api(f"repos/{repo}/private-vulnerability-reporting", run),
+        "security_and_analysis": security_and_analysis,
+        "automated_security_fixes": _api(f"repos/{repo}/automated-security-fixes", run),
+        "code_security_configuration": _api(f"repos/{repo}/code-security-configuration", run),
+        "vulnerability_alerts_configuration": _run_status(
+            ["gh", "api", "--include", f"repos/{repo}/vulnerability-alerts"], run
+        ),
+        "codeql_default_setup": _api(f"repos/{repo}/code-scanning/default-setup", run),
+        "pull_requests": _pull_requests(repo, run),
+        "workflows": workflows,
+        "code_scanning_alerts": _api(f"repos/{repo}/code-scanning/alerts?state=open&per_page=100", run, paginate=True),
+        "dependabot_alerts": _api(f"repos/{repo}/dependabot/alerts?state=open&per_page=100", run, paginate=True),
+        "secret_scanning_alerts": _api(f"repos/{repo}/secret-scanning/alerts?state=open&per_page=100", run, paginate=True),
+        "rulesets": _api(f"repos/{repo}/rulesets?per_page=100", run, paginate=True),
+        "releases": _api(f"repos/{repo}/releases?per_page=100", run, paginate=True),
+        "deployments": _api(f"repos/{repo}/deployments?per_page=100", run, paginate=True),
+    }
+    sections["default_branch_tip"] = (
+        _api(f"repos/{repo}/commits/{quote(default_branch, safe='')}", run)
+        if isinstance(default_branch := (repository_data.get("default_branch") if isinstance(repository_data, dict) else None), str)
+        and default_branch
+        else _unavailable("default branch unavailable")
+    )
+    sections["workflow_runs"] = _workflow_runs(repo, sections, run)
+    sections["workflow_contents"] = {
+        "available": True,
+        "data": _workflow_contents(repo, workflows, run),
+    }
+    default_branch = repository_data.get("default_branch") if isinstance(repository_data, dict) else None
+    sections["default_branch_protection"] = (
+        _default_branch_protection(repo, default_branch, run)
+        if isinstance(default_branch, str) and default_branch
+        else _unavailable("default branch unavailable")
+    )
+    sections["branches"] = (
+        _branches(repo, default_branch, sections.get("pull_requests", {}), run)
+        if isinstance(default_branch, str) and default_branch
+        else _unavailable("default branch unavailable")
+    )
+    return {
+        "repo": repo,
+        "sections": sections,
+        "selector_error": None,
+        "repo_private": repo_private,
+        "plan_gated": plan_gated,
+    }
+
+
+def _section_error(section: dict[str, JsonValue]) -> str:
+    return _compact(section.get("error", "endpoint unavailable"))
+
+
+def _blocked_access(
+    sections: dict[str, dict[str, JsonValue]], *, plan_gated: bool = False
+) -> list[ExceptionRecord]:
+    gated = _PLAN_GATED_SECTIONS if plan_gated else ()
+    return [
+        ExceptionRecord("access", name, "blocked", "restore_read_access", _section_error(sections[name]))
+        for name in _ESSENTIAL_SECTIONS
+        if name not in gated and name in sections and not sections[name].get("available", False)
+    ]
+
+
+def _pr_exceptions(sections: dict[str, dict[str, JsonValue]]) -> list[ExceptionRecord]:
+    exceptions: list[ExceptionRecord] = []
+    runs = _items(sections.get("workflow_runs", {}))
+    pull_requests_section = sections.get("pull_requests", {})
+    pull_requests_data = pull_requests_section.get("data") if isinstance(pull_requests_section, dict) else None
+    coverage = pull_requests_data.get("coverage") if isinstance(pull_requests_data, dict) else None
+    if isinstance(coverage, dict) and coverage.get("complete") is not True:
+        reasons = coverage.get("partial_reasons")
+        reason_text = ";".join(str(reason) for reason in reasons) if isinstance(reasons, list) else "unknown"
+        exceptions.append(
+            ExceptionRecord(
+                "pull_requests",
+                "open_inventory",
+                "blocked",
+                "repair_pr_inventory_collection",
+                f"source={coverage.get('source', 'unknown')};complete=false;reasons={reason_text}",
+            )
+        )
+    for pull_request in _items(sections.get("pull_requests", {})):
+        number = pull_request.get("number", "unknown")
+        url = _compact(pull_request.get("html_url", "url_unavailable"))
+        title = _compact(pull_request.get("title", "title_unavailable"), limit=120)
+        author = _compact(_author_login(pull_request) or "author_unavailable")
+        base_ref = _base_ref(pull_request)
+        head_ref = _head_ref(pull_request)
+        head_sha = _compact(_head_sha(pull_request) or "unknown", limit=40)
+        draft = _bool_state(pull_request.get("draft"))
+        mergeable = _bool_state(pull_request.get("mergeable"))
+        merge_state = _merge_state(pull_request)
+        changed_files = _compact(pull_request.get("changed_files", "unknown"))
+        additions = _compact(pull_request.get("additions", "unknown"))
+        deletions = _compact(pull_request.get("deletions", "unknown"))
+        updated_at = _compact(pull_request.get("updated_at", "unknown"))
+        review_state = _compact(pull_request.get("review_state", "unknown"))
+        check_state = _compact(pull_request.get("check_state", "unknown"))
+        check_count = _check_count(pull_request)
+        failing_checks = _check_names(pull_request, failing=True)
+        pending_checks = _check_names(pull_request, failing=False)
+        actions_state = _actions_state_for_head(_head_sha(pull_request), runs)
+        severity = (
+            "high"
+            if check_state in {"failed", "unavailable"}
+            or actions_state == "failed"
+            or review_state == "changes_requested"
+            or merge_state in {"dirty", "blocked", "behind"}
+            else "warning"
+        )
+        action = "review_dependency_pr" if "dependabot" in author.lower() else "review_automation_pr" if _is_bot(pull_request) else "review_or_merge_pr"
+        exceptions.append(
+            ExceptionRecord(
+                "pull_request",
+                f"#{number}|{url}",
+                severity,
+                action,
+                (
+                    f"title={title};author={author};base={base_ref};branch={head_ref};head_sha={head_sha};"
+                    f"draft={draft};mergeable={mergeable};merge_state={merge_state};"
+                    f"files={changed_files};additions={additions};deletions={deletions};"
+                    f"review={review_state};checks={check_state};check_count={check_count};"
+                    f"failing_checks={failing_checks};pending_checks={pending_checks};"
+                    f"actions={actions_state};updated_at={updated_at}"
+                ),
+            )
+        )
+    return exceptions
+
+
+def _parse_timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return timestamp.replace(tzinfo=UTC) if timestamp.tzinfo is None else timestamp
+
+
+def _run_time(run: dict[str, JsonValue]) -> datetime | None:
+    return _parse_timestamp(run.get("updated_at") or run.get("created_at"))
+
+
+def _workflow_identity(run: dict[str, JsonValue]) -> tuple[str, str] | None:
+    workflow_id = run.get("workflow_id")
+    if isinstance(workflow_id, int):
+        return "workflow_id", str(workflow_id)
+    path = run.get("path")
+    return ("path", path) if isinstance(path, str) and path else None
+
+
+def _actions_state_for_head(head_sha: str | None, runs: list[dict[str, JsonValue]]) -> str:
+    if not head_sha:
+        return "unknown"
+    scoped_runs = [run for run in runs if run.get("head_sha") == head_sha]
+    if not scoped_runs:
+        return "unknown"
+    if any(run.get("status") in {"in_progress", "queued", "requested", "waiting", "pending"} for run in scoped_runs):
+        return "in_progress"
+    if any(
+        run.get("status") == "completed"
+        and run.get("conclusion") in {"failure", "timed_out", "startup_failure", "action_required"}
+        and not _is_superseded_failure(run, runs)
+        for run in scoped_runs
+    ):
+        return "failed"
+    if any(run.get("status") == "completed" and run.get("conclusion") == "success" for run in scoped_runs):
+        return "passed"
+    return "unknown"
+
+
+def _scope_for_run(run: dict[str, JsonValue], *, default_tip: str, pull_requests: list[dict[str, JsonValue]]) -> str:
+    head_sha = run.get("head_sha")
+    if head_sha == default_tip:
+        return "main"
+    for pull_request in pull_requests:
+        if _head_sha(pull_request) == head_sha:
+            return f"pr#{pull_request.get('number', 'unknown')}"
+    return "unknown"
+
+
+def _run_reason(
+    run: dict[str, JsonValue],
+    *,
+    default_tip: str,
+    pull_requests: list[dict[str, JsonValue]],
+    status: object | None = None,
+    conclusion: object | None = None,
+) -> str:
+    workflow = _compact(run.get("name") or run.get("display_title") or run.get("workflow_id") or "workflow_unknown")
+    branch = _compact(run.get("head_branch", "branch_unknown"))
+    head_sha = run.get("head_sha")
+    head = head_sha[:12] if isinstance(head_sha, str) else "head_unknown"
+    event = _compact(run.get("event", "event_unknown"))
+    scope = _scope_for_run(run, default_tip=default_tip, pull_requests=pull_requests)
+    outcome = f"status={status}" if status is not None else f"conclusion={conclusion}"
+    return f"{outcome};workflow={workflow};scope={scope};branch={branch};head={head};event={event}"
+
+
+def _is_superseded_failure(failure: dict[str, JsonValue], runs: list[dict[str, JsonValue]]) -> bool:
+    identity = _workflow_identity(failure)
+    head_sha = failure.get("head_sha")
+    event = failure.get("event")
+    failure_time = _run_time(failure)
+    if (
+        identity is None
+        or not isinstance(head_sha, str)
+        or not head_sha
+        or not isinstance(event, str)
+        or not event
+        or failure_time is None
+    ):
+        return False
+    return any(
+        candidate.get("status") == "completed"
+        and candidate.get("conclusion") == "success"
+        and _workflow_identity(candidate) == identity
+        and candidate.get("head_sha") == head_sha
+        and candidate.get("event") == event
+        and (candidate_time := _run_time(candidate)) is not None
+        and candidate_time > failure_time
+        for candidate in runs
+    )
+
+
+def _action_exceptions(sections: dict[str, dict[str, JsonValue]], now: datetime) -> list[ExceptionRecord]:
+    exceptions: list[ExceptionRecord] = []
+    runs = _items(sections.get("workflow_runs", {}))
+    tip_section = sections.get("default_branch_tip", {})
+    tip_data = tip_section.get("data") if isinstance(tip_section, dict) else None
+    default_tip = tip_data.get("sha") if isinstance(tip_data, dict) else None
+    open_heads = {
+        head_sha
+        for pull_request in _items(sections.get("pull_requests", {}))
+        if isinstance(head_sha := _head_sha(pull_request), str)
+    }
+    pull_requests = _items(sections.get("pull_requests", {}))
+    if not tip_section.get("available", False) or not isinstance(default_tip, str) or not default_tip:
+        return [ExceptionRecord("access", "default_branch_tip", "blocked", "restore_read_access", "default_tip_unavailable_or_malformed")]
+    for run in runs:
+        run_id = run.get("id", "unknown")
+        url = _compact(run.get("html_url", "url_unavailable"))
+        status = run.get("status")
+        head_sha = run.get("head_sha")
+        outcome = run.get("conclusion")
+        if not isinstance(head_sha, str) or not head_sha:
+            if not (status == "completed" and outcome in {"success", "neutral", "skipped"}):
+                exceptions.append(ExceptionRecord("actions", f"{run_id}|{url}", "blocked", "classify_actions_run", "current_scope_unclassifiable;head_sha_missing"))
+            continue
+        if head_sha not in {default_tip, *open_heads}:
+            continue
+        if status not in {"completed", "in_progress", "queued", "requested", "waiting", "pending"}:
+            exceptions.append(ExceptionRecord("actions", f"{run_id}|{url}", "blocked", "classify_actions_run", f"unknown_status={status}"))
+            continue
+        if status in {"in_progress", "queued", "requested", "waiting", "pending"}:
+            started_at = _parse_timestamp(run.get("run_started_at") or run.get("created_at"))
+            if started_at is not None and now - started_at < _ACTIVE_RUN_WARNING_AGE:
+                continue
+            exceptions.append(
+                ExceptionRecord(
+                    "actions",
+                    f"{run_id}|{url}",
+                    "warning",
+                    "inspect_actions_run",
+                    _run_reason(run, status=status, default_tip=default_tip, pull_requests=pull_requests),
+                )
+            )
+            continue
+        if status == "completed" and outcome in {"failure", "timed_out", "startup_failure", "action_required", "cancelled", "stale"}:
+            if _is_superseded_failure(run, runs):
+                continue
+            if outcome == "action_required":
+                severity, action = "high", "approve_or_repair_actions"
+            elif outcome in {"cancelled", "stale"}:
+                severity, action = "warning", "inspect_actions_run"
+            else:
+                severity, action = "high", "repair_actions_failure"
+            exceptions.append(
+                ExceptionRecord(
+                    "actions",
+                    f"{run_id}|{url}",
+                    severity,
+                    action,
+                    _run_reason(run, conclusion=outcome, default_tip=default_tip, pull_requests=pull_requests),
+                )
+            )
+        elif status == "completed" and outcome not in {"success", "neutral", "skipped", "failure", "timed_out", "startup_failure", "action_required", "cancelled", "stale"}:
+            exceptions.append(ExceptionRecord("actions", f"{run_id}|{url}", "blocked", "classify_actions_run", f"unknown_conclusion={outcome}"))
+    return exceptions
+
+
+def _branch_exceptions(sections: dict[str, dict[str, JsonValue]]) -> list[ExceptionRecord]:
+    """Every remote branch must be merged, deleted, or explicitly surfaced."""
+    exceptions: list[ExceptionRecord] = []
+    for branch in _items(sections.get("branches", {})):
+        name = _compact(branch.get("name"))
+        ahead = branch.get("ahead_by")
+        age = branch.get("age_days")
+        age_text = f"{age}d" if isinstance(age, int) else "unknown"
+        subject = _compact(branch.get("last_subject"), limit=80)
+        if isinstance(branch.get("open_pr"), int):
+            continue  # tracked by an open PR; A2 handles it
+        if isinstance(ahead, int) and ahead == 0:
+            exceptions.append(
+                ExceptionRecord(
+                    "branches", name, "warning", "delete_merged_branch",
+                    f"ahead=0;age={age_text};merged_leftover",
+                )
+            )
+        else:
+            ahead_text = str(ahead) if isinstance(ahead, int) else "unknown"
+            exceptions.append(
+                ExceptionRecord(
+                    "branches", name, "warning", "review_abandoned_branch",
+                    f"ahead={ahead_text};age={age_text};last={subject}",
+                )
+            )
+    return exceptions
+
+
+def _severity(value: object, fallback: str = "high") -> str:
+    text = _compact(value).lower()
+    return text if text in {"low", "medium", "high", "critical"} else fallback
+
+
+def _alert_exceptions(sections: dict[str, dict[str, JsonValue]]) -> list[ExceptionRecord]:
+    exceptions: list[ExceptionRecord] = []
+    for system, key, action in (
+        ("codeql", "code_scanning_alerts", "triage_codeql_alert"),
+        ("dependabot", "dependabot_alerts", "triage_dependabot_alert"),
+        ("secret_scanning", "secret_scanning_alerts", "rotate_exposed_secret"),
+    ):
+        for alert in _items(sections.get(key, {})):
+            identifier, severity = _alert_details(system, alert)
+            url = _compact(alert.get("html_url", "url_unavailable"))
+            tool = alert.get("tool") if system == "codeql" else None
+            tool_name = tool.get("name") if isinstance(tool, dict) else None
+            alert_system = _compact(tool_name) if isinstance(tool_name, str) and tool_name.strip() else system
+            alert_action = "triage_code_scanning_alert" if system == "codeql" and alert_system.lower() != "codeql" else action
+            exceptions.append(ExceptionRecord(alert_system.lower() if system == "codeql" else system, f"{identifier}|{url}", severity, alert_action, "state=open"))
+    return exceptions
+
+
+def _alert_details(system: str, alert: dict[str, JsonValue]) -> tuple[str, str]:
+    if system == "codeql":
+        rule = alert.get("rule")
+        identifier = rule.get("id", "unknown") if isinstance(rule, dict) else "unknown"
+        severity = rule.get("security_severity_level") if isinstance(rule, dict) else None
+        return _compact(identifier), _severity(severity or alert.get("security_severity_level"))
+    if system == "dependabot":
+        dependency = alert.get("dependency")
+        package = dependency.get("package") if isinstance(dependency, dict) else None
+        identifier = package.get("name", "unknown") if isinstance(package, dict) else "unknown"
+        advisory = alert.get("security_advisory")
+        severity = advisory.get("severity") if isinstance(advisory, dict) else None
+        return _compact(identifier), _severity(severity)
+    return _compact(alert.get("secret_type_display_name") or alert.get("secret_type") or "unknown"), "high"
+
+
+def _config_exceptions(
+    sections: dict[str, dict[str, JsonValue]],
+    *,
+    plan_gated: bool = False,
+    repo_private: bool = False,
+) -> list[ExceptionRecord]:
+    exceptions: list[ExceptionRecord] = []
+    repository_available = sections.get("repository", {}).get("available", False)
+    dependabot_config = sections.get("dependabot_version_updates", {})
+    workflows = sections.get("workflows", {})
+    dependabot_workflow_active = any(
+        item.get("state") == "active"
+        and "dependabot" in f"{item.get('name', '')} {item.get('path', '')}".lower()
+        for item in _items(workflows)
+    )
+    if (
+        not dependabot_config.get("available", False)
+        and re.search(r"\b404\b", str(dependabot_config.get("error", "")))
+        and workflows.get("available", False)
+        and not dependabot_workflow_active
+    ):
+        exceptions.append(
+            ExceptionRecord(
+                "dependabot",
+                "version_updates",
+                "warning",
+                "add_dependabot_version_updates_config",
+                "configuration_file_missing;no_active_managed_updates_workflow",
+            )
+        )
+
+    private_reporting = sections.get("private_vulnerability_reporting", {})
+    private_reporting_data = private_reporting.get("data")
+    # Private vulnerability reporting is a public-repo feature; never suggest
+    # enabling it on a private repo regardless of plan.
+    if (
+        not repo_private
+        and private_reporting.get("available", False)
+        and isinstance(private_reporting_data, dict)
+    ):
+        if private_reporting_data.get("enabled") is False:
+            exceptions.append(
+                ExceptionRecord(
+                    "security",
+                    "private_vulnerability_reporting",
+                    "warning",
+                    "enable_private_vulnerability_reporting",
+                    "enabled=false",
+                )
+            )
+
+    security = sections.get("security_and_analysis", {})
+    security_data = security.get("data")
+    if security.get("available", False) and isinstance(security_data, dict):
+        dependency_graph = security_data.get("dependency_graph")
+        if isinstance(dependency_graph, dict) and dependency_graph.get("status") == "disabled":
+            exceptions.append(
+                ExceptionRecord(
+                    "security",
+                    "dependency_graph",
+                    "warning",
+                    "enable_dependency_graph",
+                    "status=disabled",
+                )
+            )
+        # Secret scanning (and its push protection) requires GHAS on private
+        # repos — not suggestible on a free plan.
+        for key, object_name, action in (
+            ("secret_scanning", "secret_scanning", "enable_secret_scanning"),
+            ("secret_scanning_push_protection", "secret_scanning_push_protection", "enable_secret_push_protection"),
+        ):
+            if plan_gated:
+                break
+            setting = security_data.get(key)
+            if isinstance(setting, dict) and setting.get("status") == "disabled":
+                exceptions.append(ExceptionRecord("security", object_name, "warning", action, "status=disabled"))
+
+    code_security = sections.get("code_security_configuration", {})
+    code_security_data = code_security.get("data")
+    if (
+        code_security.get("available", False)
+        and isinstance(code_security_data, dict)
+        and code_security_data.get("dependency_graph_autosubmit_action") == "disabled"
+    ):
+        exceptions.append(
+            ExceptionRecord(
+                "security",
+                "automatic_dependency_submission",
+                "warning",
+                "enable_automatic_dependency_submission",
+                "dependency_graph_autosubmit_action=disabled",
+            )
+        )
+
+    dependabot_alerts = sections.get("vulnerability_alerts_configuration", {})
+    dependabot_alerts_data = dependabot_alerts.get("data")
+    if (
+        repository_available
+        and dependabot_alerts.get("available", False)
+        and isinstance(dependabot_alerts_data, dict)
+    ):
+        if dependabot_alerts_data.get("enabled") is False:
+            exceptions.append(
+                ExceptionRecord(
+                    "dependabot",
+                    "alerts",
+                    "warning",
+                    "enable_dependabot_alerts",
+                    "enabled=false",
+                )
+            )
+
+    automated_security_fixes = sections.get("automated_security_fixes", {})
+    automated_security_fixes_data = automated_security_fixes.get("data")
+    if automated_security_fixes.get("available", False) and isinstance(automated_security_fixes_data, dict):
+        if automated_security_fixes_data.get("enabled") is False:
+            exceptions.append(
+                ExceptionRecord(
+                    "dependabot",
+                    "security_updates",
+                    "warning",
+                    "enable_dependabot_security_updates",
+                    "enabled=false",
+                )
+            )
+        elif automated_security_fixes_data.get("paused") is True:
+            exceptions.append(
+                ExceptionRecord(
+                    "dependabot",
+                    "security_updates",
+                    "warning",
+                    "resume_dependabot_security_updates",
+                    "paused=true",
+                )
+            )
+
+    codeql_default_setup = sections.get("codeql_default_setup", {})
+    codeql_default_setup_data = codeql_default_setup.get("data")
+    if codeql_default_setup.get("available", False) and isinstance(codeql_default_setup_data, dict):
+        state = codeql_default_setup_data.get("state")
+        workflows = sections.get("workflows", {})
+        active_workflow_paths = {
+            item["path"]
+            for item in _items(workflows)
+            if item.get("state") == "active" and isinstance(item.get("path"), str)
+        }
+        active_workflows = {
+            item["path"]: item
+            for item in _items(workflows)
+            if item.get("state") == "active" and isinstance(item.get("path"), str)
+        }
+        workflow_contents = sections.get("workflow_contents", {}).get("data")
+        advanced_codeql = False
+        if active_workflow_paths:
+            for path in active_workflow_paths:
+                content_section = (
+                    workflow_contents.get(path) if isinstance(workflow_contents, dict) else active_workflows[path]
+                )
+                content_data = None
+                if isinstance(content_section, dict):
+                    if content_section.get("available", False):
+                        candidate = content_section.get("data")
+                        if isinstance(candidate, dict):
+                            content_data = candidate
+                    elif isinstance(content_section.get("content"), str):
+                        content_data = content_section
+                if not isinstance(content_data, dict):
+                    continue
+                content = content_data.get("content")
+                if not isinstance(content, str):
+                    continue
+                if content_data.get("encoding") == "base64":
+                    try:
+                        content = base64.b64decode(content).decode("utf-8")
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                if (
+                    re.search(r"(?m)^\s*(?:-\s*)?uses:\s*github/codeql-action/init@", content)
+                    and re.search(r"(?m)^\s*(?:-\s*)?uses:\s*github/codeql-action/analyze@", content)
+                ):
+                    advanced_codeql = True
+                    break
+        if isinstance(state, str) and state != "configured" and not advanced_codeql and not plan_gated:
+            exceptions.append(
+                ExceptionRecord(
+                    "codeql",
+                    "default_setup",
+                    "warning",
+                    "configure_codeql_default_setup",
+                    f"state={state}",
+                )
+            )
+    return exceptions
+
+
+def _local_git_exceptions() -> list[ExceptionRecord]:
+    """Report read-only local checkout state when the current directory is one."""
+    run = _subprocess_runner
+    try:
+        checkout = run(["git", "rev-parse", "--is-inside-work-tree"])
+    except OSError:
+        return []
+    if checkout.returncode != 0 or checkout.stdout.strip() != "true":
+        return []
+
+    try:
+        status = run(["git", "status", "--porcelain=v1"])
+        upstream = run(["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
+    except OSError:
+        return []
+    if status.returncode != 0:
+        return []
+
+    exceptions: list[ExceptionRecord] = []
+    status_entries = len(status.stdout.splitlines())
+    if status_entries:
+        exceptions.append(
+            ExceptionRecord(
+                "git",
+                "worktree",
+                "warning",
+                "inspect_dirty_worktree",
+                f"count={status_entries};working_tree_changes",
+            )
+        )
+    if upstream.returncode != 0 or not upstream.stdout.strip():
+        return exceptions
+
+    try:
+        divergence = run(["git", "rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
+    except OSError:
+        return exceptions
+    if divergence.returncode != 0:
+        return exceptions
+    counts = divergence.stdout.split()
+    if len(counts) != 2 or not all(count.isdigit() for count in counts):
+        return exceptions
+    ahead, behind = (int(count) for count in counts)
+    if ahead:
+        exceptions.append(
+            ExceptionRecord(
+                "git",
+                "upstream",
+                "warning",
+                "push_unpushed_commits",
+                f"count={ahead};ahead_of_configured_upstream",
+            )
+        )
+    if behind:
+        exceptions.append(
+            ExceptionRecord(
+                "git",
+                "upstream",
+                "warning",
+                "pull_missing_commits",
+                f"count={behind};behind_configured_upstream",
+            )
+        )
+    exceptions.extend(_local_branch_exceptions(run))
+    return exceptions
+
+
+def _local_branch_exceptions(run: Runner) -> list[ExceptionRecord]:
+    """Local-only branches with unmerged work: unfinished agent traces."""
+    base = "main" if run(["git", "rev-parse", "--verify", "-q", "main"]).returncode == 0 else "master"
+    listing = run(["git", "for-each-ref", "--format=%(refname:short)", "refs/heads/"])
+    if listing.returncode != 0:
+        return []
+    exceptions: list[ExceptionRecord] = []
+    for name in listing.stdout.splitlines():
+        name = name.strip()
+        if not name or name == base:
+            continue
+        has_remote = run(["git", "rev-parse", "-q", "--verify", f"origin/{name}"])
+        if has_remote.returncode == 0:
+            continue  # remote side reports it via the branches section
+        ahead = run(["git", "rev-list", "--count", f"{base}..{name}"])
+        ahead_count = ahead.stdout.strip() if ahead.returncode == 0 else "?"
+        if ahead_count in {"0", "?"}:
+            continue
+        exceptions.append(
+            ExceptionRecord(
+                "branches",
+                f"local/{name}",
+                "warning",
+                "review_abandoned_branch",
+                f"local_only;ahead={ahead_count}",
+            )
+        )
+    return exceptions
+
+
+def _exceptions(payload: dict[str, JsonValue], now: datetime) -> list[ExceptionRecord]:
+    local_exceptions = _local_git_exceptions()
+    selector_error = payload.get("selector_error")
+    if selector_error:
+        detail = _section_error(selector_error) if isinstance(selector_error, dict) else "repository unavailable"
+        return local_exceptions + [ExceptionRecord("access", "repository", "blocked", "restore_gh_access", detail)]
+    sections = payload.get("sections")
+    if not isinstance(sections, dict):
+        return local_exceptions + [
+            ExceptionRecord("access", "repository", "blocked", "restore_gh_access", "sections unavailable")
+        ]
+    typed_sections = {name: value for name, value in sections.items() if isinstance(name, str) and isinstance(value, dict)}
+    plan_gated = payload.get("plan_gated") is True
+    repo_private = payload.get("repo_private") is True
+    findings = (
+        local_exceptions
+        + _config_exceptions(typed_sections, plan_gated=plan_gated, repo_private=repo_private)
+        + _blocked_access(typed_sections, plan_gated=plan_gated)
+        + _pr_exceptions(typed_sections)
+        + _action_exceptions(typed_sections, now)
+        + _alert_exceptions(typed_sections)
+        + _branch_exceptions(typed_sections)
+    )
+    rank = {"blocked": 0, "critical": 1, "high": 2, "warning": 3, "medium": 4, "low": 5}
+    return sorted(findings, key=lambda item: rank.get(item.severity, 3))
+
+
+def _summary(exceptions: list[ExceptionRecord]) -> str:
+    severity_counts = {severity: sum(1 for item in exceptions if item.severity == severity) for severity in ("blocked", "critical", "high", "warning", "medium", "low")}
+    system_counts: dict[str, int] = {}
+    action_counts: dict[str, int] = {}
+    for item in exceptions:
+        system_counts[item.system] = system_counts.get(item.system, 0) + 1
+        action_counts[item.action] = action_counts.get(item.action, 0) + 1
+    systems = ",".join(f"{name}:{count}" for name, count in sorted(system_counts.items())) or "none"
+    actions = ",".join(f"{name}:{count}" for name, count in sorted(action_counts.items())) or "none"
+    return (
+        f"SUMMARY: total={len(exceptions)} blocked={severity_counts['blocked']} "
+        f"high={severity_counts['high']} warning={severity_counts['warning']} "
+        f"systems={systems} actions={actions} "
+        f"critical={severity_counts['critical']} medium={severity_counts['medium']} low={severity_counts['low']}"
+    )
+
+
+def _is_release_workflow(workflow: dict[str, JsonValue]) -> bool:
+    text = f"{workflow.get('name', '')} {workflow.get('path', '')}".lower()
+    return any(marker in text for marker in ("release", "release-please", "publish", "deploy"))
+
+
+def _latest_run_for_scope(runs: list[dict[str, JsonValue]], scope_sha: str | None) -> dict[str, JsonValue] | None:
+    candidates = [
+        run
+        for run in runs
+        if isinstance(scope_sha, str)
+        and scope_sha
+        and run.get("head_sha") == scope_sha
+        and _run_time(run) is not None
+    ]
+    return max(candidates, key=lambda run: _run_time(run) or datetime.min.replace(tzinfo=UTC), default=None)
+
+
+def _latest_release(releases: list[dict[str, JsonValue]]) -> dict[str, JsonValue] | None:
+    candidates = [release for release in releases if _parse_timestamp(release.get("published_at")) is not None]
+    return max(candidates, key=lambda release: _parse_timestamp(release.get("published_at")) or datetime.min.replace(tzinfo=UTC), default=None)
+
+
+def _info_records(payload: dict[str, JsonValue]) -> list[InfoRecord]:
+    sections = payload.get("sections")
+    if not isinstance(sections, dict):
+        return []
+    typed_sections = {name: value for name, value in sections.items() if isinstance(name, str) and isinstance(value, dict)}
+    records: list[InfoRecord] = []
+
+    if payload.get("plan_gated") is True:
+        records.append(
+            InfoRecord(
+                "plan",
+                "security_features",
+                "gated",
+                "private repo of an owner declared on the GitHub Free plan; GHAS features cannot be enabled (--free-plan-owner)",
+            )
+        )
+        records.append(InfoRecord("plan_gated", "code_scanning", "unavailable", "requires paid plan (GHAS)"))
+        records.append(InfoRecord("plan_gated", "secret_scanning", "unavailable", "requires paid plan (GHAS)"))
+
+    pull_requests = typed_sections.get("pull_requests", {})
+    if pull_requests.get("available", False):
+        items = _items(pull_requests)
+        data = pull_requests.get("data")
+        coverage = data.get("coverage") if isinstance(data, dict) else {}
+        source = coverage.get("source", "unknown") if isinstance(coverage, dict) else "unknown"
+        complete = coverage.get("complete", "unknown") if isinstance(coverage, dict) else "unknown"
+        records.append(
+            InfoRecord(
+                "pull_requests",
+                "open",
+                "none" if not items else "present",
+                f"fetched_via={source};count={len(items)};complete={str(complete).lower()}",
+            )
+        )
+
+    workflows = typed_sections.get("workflows", {})
+    workflow_items = _items(workflows) if workflows.get("available", False) else []
+    if workflows.get("available", False):
+        active_workflows = [workflow for workflow in workflow_items if workflow.get("state") == "active"]
+        records.append(
+            InfoRecord(
+                "workflows",
+                "actions",
+                "not_configured" if not workflow_items else "configured",
+                f"total={len(workflow_items)};active={len(active_workflows)}",
+            )
+        )
+        release_workflows = [workflow for workflow in active_workflows if _is_release_workflow(workflow)]
+        records.append(
+            InfoRecord(
+                "releases",
+                "release_cycle",
+                "not_configured" if not release_workflows else "configured",
+                f"release_workflows={len(release_workflows)}",
+            )
+        )
+
+    runs = _items(typed_sections.get("workflow_runs", {}))
+    tip_section = typed_sections.get("default_branch_tip", {})
+    tip_data = tip_section.get("data") if isinstance(tip_section, dict) else None
+    default_tip = tip_data.get("sha") if isinstance(tip_data, dict) else None
+    if typed_sections.get("workflow_runs", {}).get("available", False):
+        latest = _latest_run_for_scope(runs, default_tip if isinstance(default_tip, str) else None)
+        if latest is None:
+            records.append(InfoRecord("workflow_runs", "main", "none", "no_runs_for_default_branch_tip"))
+        else:
+            workflow = _compact(latest.get("name") or latest.get("display_title") or latest.get("workflow_id") or "workflow_unknown")
+            status = _compact(latest.get("status", "unknown"))
+            conclusion = _compact(latest.get("conclusion", "unknown"))
+            latest_state = (
+                "green"
+                if latest.get("status") == "completed" and latest.get("conclusion") == "success"
+                else "running"
+                if latest.get("status") in {"in_progress", "queued", "requested", "waiting", "pending"}
+                else "not_green"
+            )
+            records.append(
+                InfoRecord(
+                    "workflow_runs",
+                    "latest_main",
+                    latest_state,
+                    f"workflow={workflow};status={status};conclusion={conclusion}",
+                )
+            )
+
+    branches_section = typed_sections.get("branches", {})
+    if branches_section.get("available", False):
+        branch_items = _items(branches_section)
+        tracked = [item for item in branch_items if isinstance(item.get("open_pr"), int)]
+        leftovers = [item for item in branch_items if item.get("ahead_by") == 0 and not isinstance(item.get("open_pr"), int)]
+        records.append(
+            InfoRecord(
+                "branches",
+                "inventory",
+                "none" if not branch_items else "present",
+                f"total={len(branch_items)};tracked={len(tracked)};merged_leftovers={len(leftovers)}",
+            )
+        )
+        for branch in tracked:
+            records.append(
+                InfoRecord(
+                    "branches",
+                    _compact(branch.get("name")),
+                    "tracked",
+                    f"pr#{branch.get('open_pr')};ahead={branch.get('ahead_by')}",
+                )
+            )
+
+    releases_section = typed_sections.get("releases", {})
+    if releases_section.get("available", False):
+        releases = _items(releases_section)
+        latest_release = _latest_release(releases)
+        records.append(
+            InfoRecord(
+                "releases",
+                "published",
+                "none" if latest_release is None else "present",
+                "latest=none"
+                if latest_release is None
+                else f"latest={_compact(latest_release.get('tag_name') or latest_release.get('name') or 'unknown')}",
+            )
+        )
+
+    deployments_section = typed_sections.get("deployments", {})
+    if deployments_section.get("available", False):
+        deployments = _items(deployments_section)
+        records.append(
+            InfoRecord(
+                "deployments",
+                "github_deployments",
+                "none" if not deployments else "present",
+                f"count={len(deployments)}",
+            )
+        )
+
+    return records
+
+
+def render(payload: dict[str, JsonValue], *, now: datetime | None = None) -> str:
+    if payload.get("skipped"):
+        return f"SWEEP: skipped\nREPO: {_compact(payload.get('repo'))}"
+    all_exceptions = _exceptions(payload, now or datetime.now(UTC))
+    status = "blocked" if any(item.severity == "blocked" for item in all_exceptions) else "action_required" if all_exceptions else "clean"
+    repo = _compact(payload.get("repo") or "unavailable")
+    info = _info_records(payload)
+    return "\n".join(
+        [
+            f"SWEEP: {status}",
+            f"REPO: {repo}",
+            _summary(all_exceptions),
+            *(item.render() for item in info),
+            *(item.render() for item in all_exceptions),
+        ]
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("repo", nargs="?", help="OWNER/REPO; defaults to gh repo view")
+    parser.add_argument(
+        "--free-plan-owner",
+        action="append",
+        default=None,
+        metavar="OWNER",
+        help="an owner whose private repositories run on the GitHub Free plan; repeatable "
+        "(else GITHUB_SWEEP_FREE_PLAN_OWNERS, comma-separated)",
+    )
+    parser.add_argument(
+        "--ignore-file",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="repositories the sweep leaves alone, one owner/repo a line "
+        "(else GITHUB_SWEEP_IGNORE_FILE, else github-audit-ignore.txt beside the script)",
+    )
+    args = parser.parse_args(argv)
+    owners = (
+        None
+        if args.free_plan_owner is None
+        else frozenset(owner.strip().lower() for owner in args.free_plan_owner)
+    )
+    print(render(sweep(args.repo, ignore_file=args.ignore_file, free_plan_owners=owners)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
