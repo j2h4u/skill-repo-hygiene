@@ -222,8 +222,9 @@ Reaction map for `action=` values:
 | `rotate_exposed_secret` | Stop; ask operator immediately |
 | `enable_secret_scanning` / `enable_dependabot_alerts` / … | On private free-plan repos these are plan-gated — verify with `gh api repos/<repo>` plan info before claiming they're fixable; document as intentional divergence when not |
 | `restore_read_access` | Distinguish HTTP 403 "not enabled" from real auth loss; the former is a config gap, not broken `gh` |
-| `delete_merged_branch` | Branch fully in main, no PR → `git push origin --delete <name>` (stale local tracking refs: `git fetch --prune`) |
-| `review_abandoned_branch` | Unmerged work, no open PR → surface to operator with the `last=` subject; `local_only` branches never deleted silently |
+| `delete_merged_branch` | Branch fully in main or squash-merged (`merged_pr=#N`), no open PR → `git push origin --delete <name>` (local-only `local/<name>` → `git branch -d <name>`; stale local tracking refs: `git fetch --prune`) |
+| `review_abandoned_branch` | Unmerged work, no open PR (`closed_pr=#N` if a PR was closed unmerged) → surface to operator with the `last=` subject; `local_only` branches never deleted silently |
+| `resume_dependabot_security_updates` | GitHub paused security updates (typically after inactivity); PUT alone leaves `paused=true` — reset with `DELETE` then `PUT` on `repos/<repo>/automated-security-fixes` and verify `paused=false` |
 
 Coverage marker: `INFO: pull_requests open ... complete=true` → do NOT re-run
 `gh pr list` (duplicate call). Supplement with direct `gh` only for concrete gaps.

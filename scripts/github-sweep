@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -258,12 +259,11 @@ def _pull_requests(repo: str, runner: Runner) -> dict[str, JsonValue]:
         )
 
     bots = [pull_request for pull_request in pull_requests if _is_bot(pull_request)]
-    enji = [pull_request for pull_request in pull_requests if "enji" in _author_login(pull_request).lower()]
     return {
         "available": True,
         "data": {
             "items": pull_requests,
-            "groups": {"bot_authored": bots, "enji_authored": enji},
+            "groups": {"bot_authored": bots},
             "coverage": {
                 "source": "github_api",
                 "complete": not partial_reasons,
@@ -351,6 +351,21 @@ def _check_names(pull_request: dict[str, JsonValue], *, failing: bool) -> str:
     return ",".join(names) if names else "none"
 
 
+def _closed_pr_for_branch(repo: str, branch: str, runner: Runner) -> dict[str, JsonValue] | None:
+    owner = repo.split("/", 1)[0]
+    response = _api(
+        f"repos/{repo}/pulls?state=closed&head={quote(f'{owner}:{branch}', safe='')}&per_page=5",
+        runner,
+    )
+    if not response.get("available", False) or not isinstance(response.get("data"), list):
+        return None
+    closed = [item for item in response["data"] if isinstance(item, dict) and isinstance(item.get("number"), int)]
+    if not closed:
+        return None
+    chosen = next((item for item in closed if item.get("merged_at")), closed[0])
+    return {"number": chosen["number"], "merged": bool(chosen.get("merged_at"))}
+
+
 def _branches(
     repo: str, default_branch: str, pull_requests: dict[str, JsonValue], runner: Runner
 ) -> dict[str, JsonValue]:
@@ -390,6 +405,12 @@ def _branches(
         timestamp = _parse_timestamp(committer.get("date") if isinstance(committer, dict) else None)
         message = tip_data.get("message") if isinstance(tip_data, dict) else None
         subject = _compact(message.splitlines()[0]) if isinstance(message, str) and message else "unknown"
+        open_pr = open_heads.get(name)
+        closed_pr = (
+            _closed_pr_for_branch(repo, name, runner)
+            if open_pr is None and not (isinstance(ahead, int) and ahead == 0)
+            else None
+        )
         records.append(
             {
                 "name": name,
@@ -397,19 +418,11 @@ def _branches(
                 "compare_state": state,
                 "age_days": (now - timestamp).days if timestamp is not None else None,
                 "last_subject": subject,
-                "open_pr": open_heads.get(name),
+                "open_pr": open_pr,
+                "closed_pr": closed_pr,
             }
         )
     return {"available": True, "data": {"branches": records}}
-
-
-def _default_branch_protection(repo: str, branch: str, runner: Runner) -> dict[str, JsonValue]:
-    protection = _api(f"repos/{repo}/branches/{branch}/protection", runner)
-    if protection["available"]:
-        return {"available": True, "data": {"protected": True, "rules": protection["data"]}}
-    if "Branch not protected" in str(protection.get("error", "")):
-        return {"available": True, "data": {"protected": False}}
-    return protection
 
 
 def _workflow_contents(repo: str, workflows: dict[str, JsonValue], runner: Runner) -> dict[str, dict[str, JsonValue]]:
@@ -473,7 +486,7 @@ def sweep(
         if not local_repo:
             try:
                 remote = run(["git", "remote", "get-url", "origin"])
-                match = re.fullmatch(r"(?:https?://github\.com/|ssh://git@github\.com/|git@github\.com:)([^/\s]+/[^/\s]+?)(?:\.git)?\s*", remote.stdout, re.I) if remote.returncode == 0 else None
+                match = _ORIGIN_RE.fullmatch(remote.stdout.strip()) if remote.returncode == 0 else None
                 local_repo = match.group(1) if match else None
             except OSError:
                 pass
@@ -502,49 +515,65 @@ def sweep(
         if isinstance(security_data, dict)
         else _unavailable("security_and_analysis missing from repository response")
     )
-    workflows = _api(f"repos/{repo}/actions/workflows?per_page=100", run, paginate=True)
-    sections: dict[str, dict[str, JsonValue]] = {
-        "repository": repository,
-        "dependabot_version_updates": _api(f"repos/{repo}/contents/.github/dependabot.yml", run),
-        "private_vulnerability_reporting": _api(f"repos/{repo}/private-vulnerability-reporting", run),
-        "security_and_analysis": security_and_analysis,
-        "automated_security_fixes": _api(f"repos/{repo}/automated-security-fixes", run),
-        "code_security_configuration": _api(f"repos/{repo}/code-security-configuration", run),
-        "vulnerability_alerts_configuration": _run_status(
+    default_branch = repository_data.get("default_branch") if isinstance(repository_data, dict) else None
+    default_branch_str = default_branch if isinstance(default_branch, str) and default_branch else None
+    sections: dict[str, dict[str, JsonValue]] = {"repository": repository, "security_and_analysis": security_and_analysis}
+    phase1_tasks: dict[str, Callable[[], dict[str, JsonValue]]] = {
+        "dependabot_version_updates": lambda: _api(f"repos/{repo}/contents/.github/dependabot.yml", run),
+        "private_vulnerability_reporting": lambda: _api(f"repos/{repo}/private-vulnerability-reporting", run),
+        "automated_security_fixes": lambda: _api(f"repos/{repo}/automated-security-fixes", run),
+        "code_security_configuration": lambda: _api(f"repos/{repo}/code-security-configuration", run),
+        "vulnerability_alerts_configuration": lambda: _run_status(
             ["gh", "api", "--include", f"repos/{repo}/vulnerability-alerts"], run
         ),
-        "codeql_default_setup": _api(f"repos/{repo}/code-scanning/default-setup", run),
-        "pull_requests": _pull_requests(repo, run),
-        "workflows": workflows,
-        "code_scanning_alerts": _api(f"repos/{repo}/code-scanning/alerts?state=open&per_page=100", run, paginate=True),
-        "dependabot_alerts": _api(f"repos/{repo}/dependabot/alerts?state=open&per_page=100", run, paginate=True),
-        "secret_scanning_alerts": _api(f"repos/{repo}/secret-scanning/alerts?state=open&per_page=100", run, paginate=True),
-        "rulesets": _api(f"repos/{repo}/rulesets?per_page=100", run, paginate=True),
-        "releases": _api(f"repos/{repo}/releases?per_page=100", run, paginate=True),
-        "deployments": _api(f"repos/{repo}/deployments?per_page=100", run, paginate=True),
+        "codeql_default_setup": lambda: _api(f"repos/{repo}/code-scanning/default-setup", run),
+        "pull_requests": lambda: _pull_requests(repo, run),
+        "workflows": lambda: _api(f"repos/{repo}/actions/workflows?per_page=100", run, paginate=True),
+        "code_scanning_alerts": lambda: _api(f"repos/{repo}/code-scanning/alerts?state=open&per_page=100", run, paginate=True),
+        "dependabot_alerts": lambda: _api(f"repos/{repo}/dependabot/alerts?state=open&per_page=100", run, paginate=True),
+        "secret_scanning_alerts": lambda: _api(f"repos/{repo}/secret-scanning/alerts?state=open&per_page=100", run, paginate=True),
+        "releases": lambda: _api(f"repos/{repo}/releases?per_page=100", run, paginate=True),
+        "deployments": lambda: _api(f"repos/{repo}/deployments?per_page=100", run, paginate=True),
     }
-    sections["default_branch_tip"] = (
-        _api(f"repos/{repo}/commits/{quote(default_branch, safe='')}", run)
-        if isinstance(default_branch := (repository_data.get("default_branch") if isinstance(repository_data, dict) else None), str)
-        and default_branch
-        else _unavailable("default branch unavailable")
+    if default_branch_str:
+        phase1_tasks["default_branch_tip"] = lambda: _api(
+            f"repos/{repo}/commits/{quote(default_branch_str, safe='')}", run
+        )
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = {name: pool.submit(task) for name, task in phase1_tasks.items()}
+        for name, future in futures.items():
+            sections[name] = future.result()
+    if not default_branch_str:
+        sections["default_branch_tip"] = _unavailable("default branch unavailable")
+
+    codeql_setup = sections["codeql_default_setup"]
+    codeql_data = codeql_setup.get("data")
+    needs_workflow_contents = (
+        not plan_gated
+        and codeql_setup.get("available", False)
+        and isinstance(codeql_data, dict)
+        and isinstance(codeql_data.get("state"), str)
+        and codeql_data.get("state") != "configured"
     )
-    sections["workflow_runs"] = _workflow_runs(repo, sections, run)
-    sections["workflow_contents"] = {
-        "available": True,
-        "data": _workflow_contents(repo, workflows, run),
-    }
-    default_branch = repository_data.get("default_branch") if isinstance(repository_data, dict) else None
-    sections["default_branch_protection"] = (
-        _default_branch_protection(repo, default_branch, run)
-        if isinstance(default_branch, str) and default_branch
-        else _unavailable("default branch unavailable")
-    )
-    sections["branches"] = (
-        _branches(repo, default_branch, sections.get("pull_requests", {}), run)
-        if isinstance(default_branch, str) and default_branch
-        else _unavailable("default branch unavailable")
-    )
+    workflows = sections["workflows"]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        runs_future = pool.submit(_workflow_runs, repo, sections, run)
+        branches_future = (
+            pool.submit(_branches, repo, default_branch_str, sections.get("pull_requests", {}), run)
+            if default_branch_str
+            else None
+        )
+        contents_future = (
+            pool.submit(_workflow_contents, repo, workflows, run) if needs_workflow_contents else None
+        )
+        sections["workflow_runs"] = runs_future.result()
+        sections["branches"] = (
+            branches_future.result() if branches_future is not None else _unavailable("default branch unavailable")
+        )
+        sections["workflow_contents"] = {
+            "available": True,
+            "data": contents_future.result() if contents_future is not None else {},
+        }
     return {
         "repo": repo,
         "sections": sections,
@@ -809,11 +838,29 @@ def _branch_exceptions(sections: dict[str, dict[str, JsonValue]]) -> list[Except
         subject = _compact(branch.get("last_subject"), limit=80)
         if isinstance(branch.get("open_pr"), int):
             continue  # tracked by an open PR; A2 handles it
+        closed_pr = branch.get("closed_pr")
+        closed_num = closed_pr.get("number") if isinstance(closed_pr, dict) else None
         if isinstance(ahead, int) and ahead == 0:
             exceptions.append(
                 ExceptionRecord(
                     "branches", name, "warning", "delete_merged_branch",
                     f"ahead=0;age={age_text};merged_leftover",
+                )
+            )
+        elif isinstance(closed_pr, dict) and closed_pr.get("merged") is True and isinstance(closed_num, int):
+            ahead_text = str(ahead) if isinstance(ahead, int) else "unknown"
+            exceptions.append(
+                ExceptionRecord(
+                    "branches", name, "warning", "delete_merged_branch",
+                    f"ahead={ahead_text};age={age_text};merged_pr=#{closed_num}",
+                )
+            )
+        elif isinstance(closed_num, int):
+            ahead_text = str(ahead) if isinstance(ahead, int) else "unknown"
+            exceptions.append(
+                ExceptionRecord(
+                    "branches", name, "warning", "review_abandoned_branch",
+                    f"ahead={ahead_text};age={age_text};closed_pr=#{closed_num};last={subject}",
                 )
             )
         else:
@@ -1061,23 +1108,26 @@ def _config_exceptions(
     return exceptions
 
 
-def _cwd_is_the_repo(repo: object) -> bool:
+def _cwd_is_the_repo(repo: object, runner: Runner | None = None) -> bool:
     """Whether the working directory is a checkout of `repo`: its local state
     is then part of the sweep. From another checkout it is another's, and is
     left out. Without a repository to compare with, it is taken as the one."""
     if not isinstance(repo, str) or not repo.strip():
         return True
+    run = runner or _subprocess_runner
     try:
-        remote = _subprocess_runner(["git", "remote", "get-url", "origin"])
+        remote = run(["git", "remote", "get-url", "origin"])
     except OSError:
         return False
     match = _ORIGIN_RE.fullmatch(remote.stdout.strip()) if remote.returncode == 0 else None
     return match is not None and match.group(1).lower() == repo.strip().lower()
 
 
-def _local_git_exceptions() -> list[ExceptionRecord]:
+def _local_git_exceptions(
+    runner: Runner | None = None, *, default_branch: str | None = None
+) -> list[ExceptionRecord]:
     """Report read-only local checkout state when the current directory is one."""
-    run = _subprocess_runner
+    run = runner or _subprocess_runner
     try:
         checkout = run(["git", "rev-parse", "--is-inside-work-tree"])
     except OSError:
@@ -1105,46 +1155,47 @@ def _local_git_exceptions() -> list[ExceptionRecord]:
                 f"count={status_entries};working_tree_changes",
             )
         )
-    if upstream.returncode != 0 or not upstream.stdout.strip():
-        return exceptions
-
-    try:
-        divergence = run(["git", "rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
-    except OSError:
-        return exceptions
-    if divergence.returncode != 0:
-        return exceptions
-    counts = divergence.stdout.split()
-    if len(counts) != 2 or not all(count.isdigit() for count in counts):
-        return exceptions
-    ahead, behind = (int(count) for count in counts)
-    if ahead:
-        exceptions.append(
-            ExceptionRecord(
-                "git",
-                "upstream",
-                "warning",
-                "push_unpushed_commits",
-                f"count={ahead};ahead_of_configured_upstream",
-            )
-        )
-    if behind:
-        exceptions.append(
-            ExceptionRecord(
-                "git",
-                "upstream",
-                "warning",
-                "pull_missing_commits",
-                f"count={behind};behind_configured_upstream",
-            )
-        )
-    exceptions.extend(_local_branch_exceptions(run))
+    if upstream.returncode == 0 and upstream.stdout.strip():
+        try:
+            divergence = run(["git", "rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
+        except OSError:
+            divergence = None
+        if divergence is not None and divergence.returncode == 0:
+            counts = divergence.stdout.split()
+            if len(counts) == 2 and all(count.isdigit() for count in counts):
+                ahead, behind = (int(count) for count in counts)
+                if ahead:
+                    exceptions.append(
+                        ExceptionRecord(
+                            "git",
+                            "upstream",
+                            "warning",
+                            "push_unpushed_commits",
+                            f"count={ahead};ahead_of_configured_upstream",
+                        )
+                    )
+                if behind:
+                    exceptions.append(
+                        ExceptionRecord(
+                            "git",
+                            "upstream",
+                            "warning",
+                            "pull_missing_commits",
+                            f"count={behind};behind_configured_upstream",
+                        )
+                    )
+    exceptions.extend(_local_branch_exceptions(run, default_branch=default_branch))
     return exceptions
 
 
-def _local_branch_exceptions(run: Runner) -> list[ExceptionRecord]:
-    """Local-only branches with unmerged work: unfinished agent traces."""
-    base = "main" if run(["git", "rev-parse", "--verify", "-q", "main"]).returncode == 0 else "master"
+def _local_branch_exceptions(run: Runner, *, default_branch: str | None = None) -> list[ExceptionRecord]:
+    """Local-only branches: merged leftovers and unmerged agent traces."""
+    if default_branch and run(["git", "rev-parse", "--verify", "-q", default_branch]).returncode == 0:
+        base = default_branch
+    elif run(["git", "rev-parse", "--verify", "-q", "main"]).returncode == 0:
+        base = "main"
+    else:
+        base = "master"
     listing = run(["git", "for-each-ref", "--format=%(refname:short)", "refs/heads/"])
     if listing.returncode != 0:
         return []
@@ -1158,7 +1209,18 @@ def _local_branch_exceptions(run: Runner) -> list[ExceptionRecord]:
             continue  # remote side reports it via the branches section
         ahead = run(["git", "rev-list", "--count", f"{base}..{name}"])
         ahead_count = ahead.stdout.strip() if ahead.returncode == 0 else "?"
-        if ahead_count in {"0", "?"}:
+        if ahead_count == "?":
+            continue
+        if ahead_count == "0":
+            exceptions.append(
+                ExceptionRecord(
+                    "branches",
+                    f"local/{name}",
+                    "warning",
+                    "delete_merged_branch",
+                    "local_only;ahead=0;merged_leftover",
+                )
+            )
             continue
         exceptions.append(
             ExceptionRecord(
@@ -1173,12 +1235,26 @@ def _local_branch_exceptions(run: Runner) -> list[ExceptionRecord]:
 
 
 def _exceptions(payload: dict[str, JsonValue], now: datetime) -> list[ExceptionRecord]:
-    local_exceptions = _local_git_exceptions() if _cwd_is_the_repo(payload.get("repo")) else []
+    sections = payload.get("sections")
+    repo_section = sections.get("repository") if isinstance(sections, dict) else None
+    repo_data = repo_section.get("data") if isinstance(repo_section, dict) else None
+    default_branch = (
+        repo_data.get("default_branch")
+        if isinstance(repo_data, dict) and isinstance(repo_data.get("default_branch"), str)
+        else None
+    )
+    if _cwd_is_the_repo(payload.get("repo")):
+        local_exceptions = (
+            _local_git_exceptions(default_branch=default_branch)
+            if default_branch is not None
+            else _local_git_exceptions()
+        )
+    else:
+        local_exceptions = []
     selector_error = payload.get("selector_error")
     if selector_error:
         detail = _section_error(selector_error) if isinstance(selector_error, dict) else "repository unavailable"
         return local_exceptions + [ExceptionRecord("access", "repository", "blocked", "restore_gh_access", detail)]
-    sections = payload.get("sections")
     if not isinstance(sections, dict):
         return local_exceptions + [
             ExceptionRecord("access", "repository", "blocked", "restore_gh_access", "sections unavailable")
@@ -1327,7 +1403,15 @@ def _info_records(payload: dict[str, JsonValue]) -> list[InfoRecord]:
     if branches_section.get("available", False):
         branch_items = _items(branches_section)
         tracked = [item for item in branch_items if isinstance(item.get("open_pr"), int)]
-        leftovers = [item for item in branch_items if item.get("ahead_by") == 0 and not isinstance(item.get("open_pr"), int)]
+        leftovers = [
+            item
+            for item in branch_items
+            if not isinstance(item.get("open_pr"), int)
+            and (
+                item.get("ahead_by") == 0
+                or (isinstance(item.get("closed_pr"), dict) and item["closed_pr"].get("merged") is True)
+            )
+        ]
         records.append(
             InfoRecord(
                 "branches",

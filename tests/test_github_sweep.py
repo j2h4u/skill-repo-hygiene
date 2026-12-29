@@ -655,3 +655,109 @@ def test_the_local_state_of_another_checkout_is_not_swept(monkeypatch):
     monkeypatch.setattr(github_sweep, "_cwd_is_the_repo", lambda repo: False)
     findings = github_sweep._exceptions({"repo": "j2h4u/demo", "sections": {}}, github_sweep.datetime.now(github_sweep.UTC))
     assert sentinel not in findings
+
+
+def test_squash_merged_remote_branch_requires_deletion_and_counts_as_leftover():
+    sections = _branch_sections(
+        {
+            "name": "dependabot/uv/gitpython-3.2.1",
+            "ahead_by": 1,
+            "age_days": 59,
+            "last_subject": "bump",
+            "open_pr": None,
+            "closed_pr": {"number": 12, "merged": True},
+        }
+    )
+
+    exceptions = github_sweep._branch_exceptions(sections)
+    assert len(exceptions) == 1
+    assert exceptions[0].action == "delete_merged_branch"
+    assert "merged_pr=#12" in exceptions[0].reason
+
+    records = github_sweep._info_records({"sections": sections})
+    inventory = [record for record in records if record.object_name == "inventory"]
+    assert inventory and inventory[0].detail == "total=1;tracked=0;merged_leftovers=1"
+
+
+def test_closed_unmerged_remote_branch_includes_pr_context():
+    sections = _branch_sections(
+        {
+            "name": "old/rejected",
+            "ahead_by": 2,
+            "age_days": 10,
+            "last_subject": "rejected_change",
+            "open_pr": None,
+            "closed_pr": {"number": 13, "merged": False},
+        }
+    )
+
+    exceptions = github_sweep._branch_exceptions(sections)
+    assert len(exceptions) == 1
+    assert exceptions[0].action == "review_abandoned_branch"
+    assert "closed_pr=#13" in exceptions[0].reason
+
+
+def test_sweep_skips_dead_endpoints_and_lazy_workflow_contents():
+    seen_paths = []
+
+    def runner(command):
+        if command[0] == "gh" and len(command) >= 3:
+            path = command[2]
+            seen_paths.append(path)
+            if path == "repos/owner/repo":
+                return subprocess.CompletedProcess(command, 0, json.dumps({"default_branch": "main"}), "")
+            if path == "repos/owner/repo/code-scanning/default-setup":
+                return subprocess.CompletedProcess(command, 0, json.dumps({"state": "configured"}), "")
+            if path == "repos/owner/repo/actions/workflows?per_page=100":
+                return subprocess.CompletedProcess(
+                    command, 0, json.dumps([{"workflows": [{"path": ".github/workflows/ci.yml", "state": "active"}]}]), ""
+                )
+            if path == "repos/owner/repo/commits/main":
+                return subprocess.CompletedProcess(command, 0, json.dumps({"sha": "main-head"}), "")
+        if "--include" in command:
+            return subprocess.CompletedProcess(command, 0, "HTTP/2 204\n", "")
+        data = [[]] if "--slurp" in command else []
+        return subprocess.CompletedProcess(command, 0, json.dumps(data), "")
+
+    github_sweep.sweep("owner/repo", runner=runner)
+
+    assert not any("rulesets" in p for p in seen_paths)
+    assert not any("/protection" in p for p in seen_paths)
+    assert not any("contents/.github/workflows/" in p for p in seen_paths)
+
+
+def test_local_git_exceptions_reports_local_branches_without_upstream():
+    def runner(command):
+        if command == ["git", "rev-parse", "--is-inside-work-tree"]:
+            return subprocess.CompletedProcess(command, 0, "true\n", "")
+        if command == ["git", "status", "--porcelain=v1"]:
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command == ["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]:
+            return subprocess.CompletedProcess(command, 128, "", "fatal: no upstream")
+        if command == ["git", "rev-parse", "--verify", "-q", "trunk"]:
+            return subprocess.CompletedProcess(command, 0, "sha\n", "")
+        if command[1] == "for-each-ref":
+            return subprocess.CompletedProcess(command, 0, "trunk\nmerged-local\nwip-local\n", "")
+        if command[:3] == ["git", "rev-parse", "-q"] and command[3] == "--verify":
+            return subprocess.CompletedProcess(command, 1, "", "")
+        if command == ["git", "rev-list", "--count", "trunk..merged-local"]:
+            return subprocess.CompletedProcess(command, 0, "0\n", "")
+        if command == ["git", "rev-list", "--count", "trunk..wip-local"]:
+            return subprocess.CompletedProcess(command, 0, "3\n", "")
+        return subprocess.CompletedProcess(command, 1, "", "")
+
+    findings = github_sweep._local_git_exceptions(runner=runner, default_branch="trunk")
+    by_name = {f.object_name: f for f in findings}
+    assert by_name["local/merged-local"].action == "delete_merged_branch"
+    assert by_name["local/wip-local"].action == "review_abandoned_branch"
+    assert by_name["local/wip-local"].reason == "local_only;ahead=3"
+
+
+def test_cwd_is_the_repo_uses_injected_runner():
+    def runner(command):
+        assert command == ["git", "remote", "get-url", "origin"]
+        return subprocess.CompletedProcess(command, 0, "git@github.com:j2h4u/demo.git\n", "")
+
+    assert github_sweep._cwd_is_the_repo("j2h4u/demo", runner=runner) is True
+    assert github_sweep._cwd_is_the_repo("j2h4u/other", runner=runner) is False
+
